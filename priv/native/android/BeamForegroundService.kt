@@ -50,9 +50,7 @@ class BeamForegroundService : Service() {
                 }
                 // Nobody listening (BEAM restarted or owner died): take the notification away.
                 if (!delivered) {
-                    val mayStop = MobBackgroundBridge.markStoppedFromService()
-                    stopForegroundRemove()
-                    if (mayStop) stopSelf()
+                    MobBackgroundBridge.stopFromService(this)
                     return START_NOT_STICKY
                 }
             }
@@ -88,22 +86,16 @@ class BeamForegroundService : Service() {
             }
             // A stop arrived before startForeground completed: only now, in the
             // foreground, may the service stop without crashing the app.
-            if (MobBackgroundBridge.foregrounded()) {
-                stopForegroundRemove()
-                stopSelf()
-                return START_NOT_STICKY
-            }
+            if (MobBackgroundBridge.foregrounded(this)) return START_NOT_STICKY
         } catch (e: Exception) {
             // Android 14+ while-in-use rules: app moved to background, RECORD_AUDIO revoked, etc.
             Log.e(TAG, "startForeground refused", e)
-            val (noMorePending, notifyFailure) = MobBackgroundBridge.startFailed()
-            if (notifyFailure) {
+            if (MobBackgroundBridge.startFailed(this)) {
                 try {
                     MobBackgroundBridge.nativeFailed("foreground_refused")
                 } catch (_: UnsatisfiedLinkError) {
                 }
             }
-            if (noMorePending) stopSelf()
             return START_NOT_STICKY
         }
 
@@ -133,18 +125,15 @@ class BeamForegroundService : Service() {
         // Leaving the foreground answers the time limit. A newer start in
         // flight owns the session now: it carries on once foregrounded, or
         // its refusal reaches its owner through startFailed().
-        val mayStop = MobBackgroundBridge.markStoppedFromService()
-        stopForegroundRemove()
-        if (mayStop) {
+        if (MobBackgroundBridge.stopFromService(this)) {
             try {
                 MobBackgroundBridge.nativeFailed("timeout")
             } catch (_: UnsatisfiedLinkError) {
             }
-            stopSelf()
         }
     }
 
-    private fun stopForegroundRemove() {
+    internal fun stopForegroundRemove() {
         if (Build.VERSION.SDK_INT >= 24) {
             stopForeground(STOP_FOREGROUND_REMOVE)
         } else {
