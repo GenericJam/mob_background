@@ -326,10 +326,14 @@ defmodule MobBackground do
   ### Stop behaviour
 
   `stop/0` stops any active session (owner-bound or owner-less), cancelling
-  the owner monitor if present. If `start/2` has handed `startForegroundService`
-  to Android and `onStartCommand` has not reached `startForeground` yet, the
-  bridge defers `stopSelf()` until `startForeground` completes so Android never
-  crashes with `"Context.startForegroundService() did not then call Service.startForeground()"`.
+  the owner monitor if present. Android crashes the app with
+  `"Context.startForegroundService() did not then call Service.startForeground()"`
+  when a service is stopped while a `startForegroundService` it accepted is
+  still waiting for `startForeground`, so the bridge never stops it then: a
+  `stop/0` that arrives before `onStartCommand` has reached `startForeground`
+  is deferred until it has, and a `start/2` right after a `stop/0` can't slip
+  in between the service deciding to stop and stopping. The timing of
+  `start/2` and `stop/0` calls, however fast, can't crash the app.
   If the BEAM node goes silent (no incoming distribution traffic) the OS may
   still eventually kill the process — background keep-alive prevents
   aggressive *background process killing* but not an eventual idle OOM kill

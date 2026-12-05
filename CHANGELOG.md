@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- **Android: rapid `start/2` / `stop/0` no longer crashes the app** with
+  `"Context.startForegroundService() did not then call Service.startForeground()"`
+  (MOB-548). When a `stop/0` deferred until `startForeground` was carried
+  out, a `start/2` issued in the moment between the service deciding to stop
+  and calling `stopSelf()` reached Android first, and the stop then took down
+  the service while that start still waited for `startForeground`. Every
+  `startForegroundService` call and every stop of the service now happen
+  under the bridge's lock, together with the pending-start count that
+  decides whether stopping is safe. Affects 0.3.0 and 0.3.1.
+
 ## [0.3.1] - 2026-11-19
 
 ### Added

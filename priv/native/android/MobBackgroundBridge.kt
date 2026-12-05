@@ -93,6 +93,18 @@ object MobBackgroundBridge : io.mob.plugin.MobActivityAware {
 
     // Under `lock`: notice snapshot, starts on their way to startForeground,
     // a stop waiting for them, and whether notification updates may be posted.
+    //
+    // Every startForegroundService call and every stop of the service
+    // (stopService here, stopSelf in the service) also happens while holding
+    // `lock`, together with the pendingStarts update that justifies it. So
+    // Android never receives a stop while a startForegroundService it has
+    // already accepted is still waiting for startForeground: a stop decided
+    // with pendingStarts == 0 reaches Android before any later start, and a
+    // start reaching Android first makes pendingStarts > 0. A stop in that
+    // window crashes the app with "Context.startForegroundService() did not
+    // then call Service.startForeground()" (MOB-548). Never call the native*
+    // thunks while holding `lock`: they take the NIF's lock, which the NIF
+    // holds while calling into this bridge.
     private val lock = Any()
     private var state = NoticeState()
     private var pendingStarts = 0
@@ -270,16 +282,16 @@ object MobBackgroundBridge : io.mob.plugin.MobActivityAware {
     fun background_stop() {
         synchronized(lock) {
             live = false
-            // Never call stopService while a startForegroundService hasn't reached
-            // startForeground yet: Android crashes with "did not then call Service.startForeground()".
+            // A startForegroundService hasn't reached startForeground yet: that
+            // start stops the service once it has (foregrounded()).
             if (pendingStarts > 0) {
                 stopWanted = true
                 return
             }
+            // Read only thread-safe context refs here (`service` is main-thread-only).
+            val ctx = appContext ?: activityRef?.get() ?: return
+            ctx.stopService(Intent(ctx, BeamForegroundService::class.java))
         }
-        // Read only thread-safe context refs here (`service` is main-thread-only).
-        val ctx = appContext ?: activityRef?.get() ?: return
-        ctx.stopService(Intent(ctx, BeamForegroundService::class.java))
     }
 
     private fun startInternal(
@@ -301,44 +313,39 @@ object MobBackgroundBridge : io.mob.plugin.MobActivityAware {
             actionIds = actionIds.copyOf(),
             actionLabels = actionLabels.copyOf()
         )
-        val prevState: NoticeState
-        val prevLive: Boolean
-        val prevStopWanted: Boolean
-        synchronized(lock) {
-            prevState = state
-            prevLive = live
-            prevStopWanted = stopWanted
-            state = next
-            pendingStarts++
-            stopWanted = false
-            live = false
-        }
         val intent = Intent(activity, BeamForegroundService::class.java).apply {
             putExtra(EXTRA_MODE, mode)
             putExtra(EXTRA_STICKY, sticky)
         }
-        return try {
-            if (Build.VERSION.SDK_INT >= 26) {
-                activity.startForegroundService(intent)
-            } else {
-                activity.startService(intent)
-            }
-            main.post { requestPost() }
-            null
-        } catch (e: Exception) {
-            Log.e(TAG, "startForegroundService refused", e)
-            synchronized(lock) {
-                if (pendingStarts > 0) pendingStarts--
+        synchronized(lock) {
+            val prevState = state
+            val prevLive = live
+            val prevStopWanted = stopWanted
+            state = next
+            pendingStarts++
+            stopWanted = false
+            live = false
+            try {
+                if (Build.VERSION.SDK_INT >= 26) {
+                    activity.startForegroundService(intent)
+                } else {
+                    activity.startService(intent)
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "startForegroundService refused", e)
+                pendingStarts--
                 // A stop asked for an earlier start still in flight still holds:
                 // that start's foregrounded() must stop the service.
-                stopWanted = stopWanted || prevStopWanted
+                stopWanted = prevStopWanted
                 if (!stopWanted) {
                     state = prevState
                     live = prevLive
                 }
+                return "refused"
             }
-            "refused"
         }
+        main.post { requestPost() }
+        return null
     }
 
     internal fun attach(s: BeamForegroundService) {
@@ -355,43 +362,59 @@ object MobBackgroundBridge : io.mob.plugin.MobActivityAware {
         }
     }
 
-    /** The service called startForeground. True if a pending stop wants it to stop now. */
-    internal fun foregrounded(): Boolean {
+    /**
+     * The service called startForeground. If a stop is waiting for no further
+     * pending start, stops the service and returns true.
+     */
+    internal fun foregrounded(s: BeamForegroundService): Boolean {
         lastPost = SystemClock.uptimeMillis()
-        return synchronized(lock) {
+        synchronized(lock) {
             if (pendingStarts > 0) pendingStarts--
             if (stopWanted && pendingStarts == 0) {
                 stopWanted = false
                 live = false
-                true
-            } else {
-                live = !stopWanted
-                false
+                s.stopForegroundRemove()
+                s.stopSelf()
+                return true
             }
+            live = !stopWanted
+            return false
         }
     }
 
     /**
-     * startForeground threw. Returns (noMorePending, shouldNotifyBeam).
-     * Never fires nativeFailed if a stop() was already issued or a newer start is pending.
+     * startForeground threw. Stops the service unless a newer start is still
+     * pending, and returns whether to notify the BEAM: never if a stop() was
+     * already issued or a newer start is pending.
      */
-    internal fun startFailed(): Pair<Boolean, Boolean> = synchronized(lock) {
+    internal fun startFailed(s: BeamForegroundService): Boolean = synchronized(lock) {
         if (pendingStarts > 0) pendingStarts--
-        val wasStopWanted = stopWanted
-        if (pendingStarts == 0) stopWanted = false
         live = false
-        val noMorePending = pendingStarts == 0
-        Pair(noMorePending, noMorePending && !wasStopWanted)
+        if (pendingStarts == 0) {
+            val wasStopWanted = stopWanted
+            stopWanted = false
+            s.stopSelf()
+            !wasStopWanted
+        } else {
+            false
+        }
     }
 
-    // The service is stopping itself (undelivered tap, time limit). Returns
-    // whether it may stopSelf() now. Not while a newer startForegroundService
-    // hasn't reached startForeground: Android would crash it, and that start
-    // belongs to a newer session, which then either reaches the foreground
-    // (and carries on) or is refused, which startFailed() reports to its owner.
-    internal fun markStoppedFromService(): Boolean = synchronized(lock) {
+    // The service is stopping itself (undelivered tap, time limit): it leaves
+    // the foreground and stops, returning true. Not while a newer
+    // startForegroundService hasn't reached startForeground: stopping would
+    // crash the app, and that start belongs to a newer session, which then
+    // either reaches the foreground (and carries on) or is refused, which
+    // startFailed() reports to its owner.
+    internal fun stopFromService(s: BeamForegroundService): Boolean = synchronized(lock) {
         live = false
-        pendingStarts == 0
+        s.stopForegroundRemove()
+        if (pendingStarts == 0) {
+            s.stopSelf()
+            true
+        } else {
+            false
+        }
     }
 
     internal fun snapshot(): NoticeState = synchronized(lock) { state }
